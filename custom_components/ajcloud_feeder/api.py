@@ -23,6 +23,8 @@ _LOGGER = logging.getLogger(__name__)
 
 APP_VERSION = "2.0.26092014"
 
+AUTH_RETRY_COOLDOWN = 300  # seconds between re-login attempts after a failure
+
 
 class AJCloudAuthError(Exception):
     """Authentication failed."""
@@ -41,6 +43,7 @@ class AJCloudApiClient:
         self._username: str | None = None
         self._password: str | None = None
         self._auth_failed: bool = False
+        self._auth_retry_after: float = 0.0
         self.uac_url: str = ""
         self.access_token: str | None = None
         self.refresh_token: str | None = None
@@ -191,18 +194,22 @@ class AJCloudApiClient:
                     self.continent_code = ident["continent"]
         except AJCloudAuthError:
             self._auth_failed = True
+            self._auth_retry_after = time.monotonic() + AUTH_RETRY_COOLDOWN
             raise
         except (aiohttp.ClientError, Exception) as err:
             raise AJCloudApiError(f"Cannot connect to AJCloud: {err}") from err
 
         self._auth_failed = False
+        self._auth_retry_after = 0.0
         _LOGGER.info("Successfully authenticated with AJCloud (UID: %s)", self.uid)
         return True
 
     async def async_ensure_auth(self) -> None:
         """Ensure token is valid, silently re-authenticating if expired without looping."""
         if self._auth_failed:
-            raise AJCloudAuthError("Authentication previously failed, manual reauth required")
+            if time.monotonic() < self._auth_retry_after:
+                raise AJCloudAuthError("Authentication previously failed, retrying later")
+            self._auth_failed = False
         if not self.access_token:
             if self._username and self._password:
                 _LOGGER.info("Session expired or missing, re-authenticating with AJCloud...")
@@ -211,34 +218,55 @@ class AJCloudApiClient:
                 raise AJCloudAuthError("Not authenticated and credentials not cached")
 
     async def _post_signed(self, url: str, data_payload: dict[str, Any], device_id: str | None = None) -> dict[str, Any]:
-        """Perform signed POST request with single re-login on 401/expired token."""
+        """Perform signed POST request with a single re-login on 401/expired token."""
         await self.async_ensure_auth()
 
-        body_obj = {
-            "meta": self._meta(device_id=device_id),
-            "data": data_payload,
-        }
-        body_str = json.dumps(body_obj, separators=(",", ":"))
-        headers = self._build_signed_headers(url, body_str)
+        async def _send() -> tuple[int, dict[str, Any]]:
+            body_obj = {
+                "meta": self._meta(device_id=device_id),
+                "data": data_payload,
+            }
+            body_str = json.dumps(body_obj, separators=(",", ":"))
+            headers = self._build_signed_headers(url, body_str)
+            async with self._session.post(
+                url, data=body_str, headers=headers, timeout=ClientTimeout(total=15)
+            ) as resp:
+                status = resp.status
+                raw = await resp.read()
+                try:
+                    data = json.loads(raw.decode("utf-8", "replace"))
+                except ValueError:
+                    # Some gateway errors (notably HTTP 401) are text/plain.
+                    data = {"code": -1, "message": raw.decode("utf-8", "replace")[:500]}
+                if not isinstance(data, dict):
+                    data = {"code": -1, "message": str(data)[:500]}
+                return status, data
 
         try:
-            async with self._session.post(url, data=body_str, headers=headers, timeout=ClientTimeout(total=15)) as resp:
-                res = await resp.json()
+            status, res = await _send()
+            code = res.get("code")
+            # Error codes 1000-1005 mean the token is invalid or expired.
+            if status in (401, 403) or code in (1000, 1001, 1002, 1003, 1004, 1005):
+                _LOGGER.warning(
+                    "AJCloud token expired (code %s, HTTP %s), attempting single re-login...",
+                    code,
+                    status,
+                )
+                self.access_token = None
+                if self._auth_failed and time.monotonic() < self._auth_retry_after:
+                    raise AJCloudAuthError("Authentication previously failed, retrying later")
+                if not (self._username and self._password):
+                    raise AJCloudAuthError("Session expired and credentials not cached")
+                await self.async_login(self._username, self._password)
+                status, res = await _send()
                 code = res.get("code")
-                # Error codes: 1000/1001/1002/1003 token invalid or expired
-                if code in (1000, 1001, 1002, 1003, 1004, 1005) or resp.status in (401, 403):
-                    _LOGGER.warning("AJCloud token expired (code %s, HTTP %s), attempting single re-login...", code, resp.status)
-                    self.access_token = None
-                    if self._username and self._password and not self._auth_failed:
-                        await self.async_login(self._username, self._password)
-                        # Re-sign and retry once
-                        body_obj["meta"] = self._meta(device_id=device_id)
-                        body_str = json.dumps(body_obj, separators=(",", ":"))
-                        headers = self._build_signed_headers(url, body_str)
-                        async with self._session.post(url, data=body_str, headers=headers, timeout=ClientTimeout(total=15)) as retry_resp:
-                            return await retry_resp.json()
-                    raise AJCloudAuthError(f"Session expired or invalid (code {code})")
-                return res
+                if status in (401, 403) or code in (1000, 1001, 1002, 1003, 1004, 1005):
+                    raise AJCloudAuthError(
+                        f"Session still invalid after re-login (code {code}, HTTP {status})"
+                    )
+            return res
+        except AJCloudAuthError:
+            raise
         except aiohttp.ClientError as err:
             _LOGGER.debug("Network error during signed request to %s: %s", url, err)
             raise AJCloudApiError(f"Network error: {err}") from err
